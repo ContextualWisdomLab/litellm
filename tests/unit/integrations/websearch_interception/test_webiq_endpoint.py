@@ -149,6 +149,7 @@ async def test_real_responses_route_preserves_request_without_synthetic_output(g
     ]
     assert len(models) == 2
     assert models[0]["tools"][0]["type"] == "function"
+    assert models[1]["tool_choice"] == {"type": "none"}
     assert "Source passage" in str(models[1]["input"])
     (message,) = r.json()["output"]
     assert message["id"] == "msg_test"
@@ -268,6 +269,8 @@ async def test_only_supplied_citations_are_returned(gateway, url, expected):
     assert r.status_code == expected, r.text
     if expected == 200:
         assert r.json()["output"][-1]["content"][0]["annotations"] == state["annotations"]
+    else:
+        assert "Unsupported Web IQ citation evidence" in r.text
 
 
 @pytest.mark.asyncio
@@ -276,6 +279,32 @@ async def test_private_tool_name_cannot_bypass_conditions(gateway):
     r = await request(tools=[{"type": "function", "name": "litellm_web_search", "parameters": {}}])
     assert r.status_code == 400, r.text
     assert models == searches == []
+
+
+@pytest.mark.asyncio
+async def test_backslash_url_is_rejected(gateway):
+    """backslashを含む URL은 도메인 확인 전에 거부되어야 함 (P2: 웹백슬래시 거부)."""
+    _, _, _, state = gateway
+    state["rows"] = [
+        {
+            "url": "https://good.example.org/evil\\payload",
+            "title": "Evil",
+            "content": "x",
+            "isAdult": False,
+        }
+    ]
+    r = await request()
+    assert r.status_code == 502, r.text
+
+
+@pytest.mark.asyncio
+async def test_streaming_is_rejected_before_model_call(gateway):
+    """스트리밍 요청은 parse_options에서 400으로 거부되며 모델 호출 전에 차단됨 (P2: 스트리밍 거부)."""
+    _, models, searches, _ = gateway
+    r = await request(stream=True)
+    assert r.status_code == 400, r.text
+    assert models == searches == []
+
 
 
 @pytest.mark.asyncio

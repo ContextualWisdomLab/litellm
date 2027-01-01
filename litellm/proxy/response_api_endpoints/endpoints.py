@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import os
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Mapping, Sequence
 from enum import Enum
 from functools import partial
@@ -17,9 +18,9 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import EMPTY_MAPPING
+from litellm.constants import EMPTY_MAPPING, LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.integrations.custom_guardrail import ModifyResponseException
-from litellm.integrations.websearch_interception.webiq import active_webiq, prepare_webiq_request, validate_citations
+from litellm.integrations.websearch_interception.webiq import active_webiq, parse_options, validate_citations
 from litellm.llms.openai.responses.guardrail_translation.handler import (
     OpenAIResponsesHandler,
     build_blocked_response,
@@ -190,6 +191,56 @@ async def _resolve_cursor_model_variant_before_auth(request: Request) -> None:
     resolved: Final = _resolve_cursor_model_variant(raw_body, llm_router)
     if resolved is not raw_body:
         _safe_set_request_parsed_body(request=request, parsed_body=resolved)
+
+
+async def prepare_webiq_request(request: Request, user: UserAPIKeyAuth = Depends(user_api_key_auth)):
+    """Bind Web IQ opt-in state after authentication and reset it at request completion."""
+    from litellm import callbacks
+    from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
+    from litellm.proxy.proxy_server import llm_router
+
+    handlers = [h for h in callbacks if isinstance(h, WebSearchInterceptionLogger) and h.search_tool_name == "webiq"]
+    if not handlers:
+        yield
+        return
+    if len(handlers) != 1:
+        raise HTTPException(503, "Web IQ interception configuration is ambiguous")
+    from litellm.proxy.common_utils.http_parsing_utils import _read_request_body
+
+    permission = user.object_permission
+    if "webiq" not in ((permission.search_tools if permission else None) or []):
+        yield
+        return
+    data = await _read_request_body(request)
+    tools = data.get("tools") or []
+    if not isinstance(tools, list):
+        raise HTTPException(400, "Unsupported or mixed Web IQ search conditions")
+    if any(
+        isinstance(t, dict) and t.get("type") == "function" and t.get("name") == LITELLM_WEB_SEARCH_TOOL_NAME
+        for t in tools
+    ):
+        raise HTTPException(400, "Unsupported or mixed Web IQ search conditions")
+    searches = [t for t in tools if isinstance(t, dict) and str(t.get("type", "")).startswith("web_search")]
+    if not searches:
+        yield
+        return
+    options = parse_options(data, tools)
+    if request.headers.get("litellm-disable-message-redaction"):
+        raise HTTPException(400, "Unsupported or mixed Web IQ search conditions")
+    if not os.environ.get("WEBIQ_API_KEY"):
+        raise HTTPException(503, "Web IQ is not configured")
+    configured = [t for t in (getattr(llm_router, "search_tools", None) or []) if t.get("search_tool_name") == "webiq"]
+    if len(configured) != 1 or (configured[0].get("litellm_params") or {}).get("search_provider") != "webiq":
+        raise HTTPException(503, "Web IQ search tool is not configured")
+    if not user.api_key:
+        raise HTTPException(403, "Authenticated key required for Web IQ")
+    await handlers[0]._authorize_search_tool(configured[0], {"metadata": {"user_api_key_auth": user}})
+    options["handler"] = handlers[0]
+    token = active_webiq.set(options)
+    try:
+        yield
+    finally:
+        active_webiq.reset(token)
 
 
 @router.post(

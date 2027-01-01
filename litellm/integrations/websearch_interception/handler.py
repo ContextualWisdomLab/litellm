@@ -512,9 +512,25 @@ class WebSearchInterceptionLogger(CustomLogger):
 
         verbose_logger.debug("WebSearchInterception: Converting Responses web_search tools to LiteLLM standard")
 
-        converted_tools: Final = [
-            get_litellm_web_search_tool_responses() if is_web_search_tool_responses(tool) else tool for tool in tools
-        ]
+        if active_webiq.get() is not None:
+            _webiq_tool: dict[str, object] = {
+                "type": "function",
+                "name": LITELLM_WEB_SEARCH_TOOL_NAME,
+                "description": "Search the web for information.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string", "description": "The search query to execute"}},
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            }
+            converted_tools: Final = [
+                dict(_webiq_tool) if is_web_search_tool_responses(tool) else tool for tool in tools
+            ]
+        else:
+            converted_tools: Final = [
+                get_litellm_web_search_tool_responses() if is_web_search_tool_responses(tool) else tool for tool in tools
+            ]
 
         converted_kwargs: Final = {**kwargs, "tools": converted_tools}
         if active_webiq.get() is not None and not kwargs.get("_agentic_loop_depth"):
@@ -524,9 +540,9 @@ class WebSearchInterceptionLogger(CustomLogger):
             converted_kwargs["parallel_tool_calls"] = False
 
         if kwargs.get("stream"):
-            verbose_logger.debug("WebSearchInterception: deployment hook converting stream=True to stream=False")
-            converted_kwargs["stream"] = False
-            converted_kwargs["_websearch_interception_converted_stream"] = True
+            from fastapi import HTTPException
+
+            raise HTTPException(502, "Web IQ does not support streaming responses")
 
         return converted_kwargs
 
@@ -1281,6 +1297,8 @@ class WebSearchInterceptionLogger(CustomLogger):
             for k, v in optional_params.items()
             if k not in {"tools", "tool_choice", "stream", "model_alias_map", "stream_response", "custom_prompt_dict"}
         }
+        if webiq_results is not None:
+            optional_params_clean["tool_choice"] = {"type": "none"}
 
         kwargs_for_followup: Final = {
             k: v
