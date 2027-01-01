@@ -37,7 +37,16 @@ def parse_options(data: dict, tools: list) -> dict:
         raise _invalid()
     if any(
         data.get(k)
-        for k in ("stream", "background", "previous_response_id", "conversation", "tool_choice", "extra_body", "prompt")
+        for k in (
+            "stream",
+            "background",
+            "previous_response_id",
+            "conversation",
+            "tool_choice",
+            "extra_body",
+            "prompt",
+            "litellm_request_debug",
+        )
     ):
         raise _invalid()
     include = data.get("include", [])
