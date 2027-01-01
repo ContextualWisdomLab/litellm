@@ -563,8 +563,11 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
     ) -> ResponsesAPIResponse:
         """No transform applied since outputs are in OpenAI spec already"""
         try:
+            from litellm.integrations.websearch_interception.webiq import active_webiq
+
+            logged_response = "[Web IQ response redacted]" if active_webiq.get() is not None else raw_response.text
             logging_obj.post_call(
-                original_response=raw_response.text,
+                original_response=logged_response,
                 additional_args={"complete_input_dict": {}},
             )
             raw_response_json: Final = raw_response.json()

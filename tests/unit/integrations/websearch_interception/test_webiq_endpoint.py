@@ -279,6 +279,43 @@ async def test_private_tool_name_cannot_bypass_conditions(gateway):
 
 
 @pytest.mark.asyncio
+async def test_request_debug_warning_redacts_raw_responses(gateway, caplog, monkeypatch):
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    update_environment = Logging.update_environment_variables
+
+    def enable_request_debug(self, litellm_params, *args, **kwargs):
+        return update_environment(self, {**litellm_params, "litellm_request_debug": True}, *args, **kwargs)
+
+    observed = []
+    callback = Logging.post_call
+
+    def capture_post_call(self, original_response, *args, **kwargs):
+        observed.append(original_response)
+        return callback(self, original_response, *args, **kwargs)
+
+    monkeypatch.setattr(Logging, "post_call", capture_post_call)
+    monkeypatch.setattr(Logging, "update_environment_variables", enable_request_debug)
+    caplog.set_level(logging.WARNING, logger=verbose_logger.name)
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        r = await request()
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+    assert r.status_code == 200, r.text
+    raw_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and record.getMessage().startswith("RAW RESPONSE:")
+    ]
+    assert raw_warnings
+    assert len(observed) == 2
+    assert observed == ["[Web IQ response redacted]"] * 2
+    assert all("[Web IQ response redacted]" in message for message in raw_warnings)
+    assert "unique-search-query" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_debug_logs_do_not_carry_the_search_query(gateway):
     records: list[str] = []
 
