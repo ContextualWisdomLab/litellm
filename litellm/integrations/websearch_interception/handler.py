@@ -33,6 +33,8 @@ from litellm.integrations.websearch_interception.tools import (
 from litellm.integrations.websearch_interception.transformation import (
     WebSearchTransformation,
 )
+from litellm.integrations.websearch_interception.webiq import active_webiq
+from litellm.integrations.websearch_interception.webiq import search as webiq_search
 from litellm.litellm_core_utils.agentic_loop_settings import (
     validated_max_agentic_loops,
 )
@@ -316,6 +318,8 @@ class WebSearchInterceptionLogger(CustomLogger):
             An AnthropicMessagesResponse dict if short-circuited, or None to
             continue normal processing.
         """
+        if self.search_tool_name == "webiq":
+            return None
         if not tools:
             return None
 
@@ -442,7 +446,12 @@ class WebSearchInterceptionLogger(CustomLogger):
                 _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=call_kwargs_view["model"])
             except Exception:
                 custom_llm_provider = ""
-        if custom_llm_provider not in self.enabled_providers:
+        if active_webiq.get() is not None:
+            if active_webiq.get()["handler"] is self and call_type in (CallTypes.responses, CallTypes.aresponses):
+                tools = kwargs.get("tools")
+                return self._convert_responses_tools(kwargs=kwargs, tools=tools) if tools else None
+            return None
+        if self.search_tool_name == "webiq" or custom_llm_provider not in self.enabled_providers:
             return None
 
         # Check if request has tools with native web_search
@@ -503,16 +512,37 @@ class WebSearchInterceptionLogger(CustomLogger):
 
         verbose_logger.debug("WebSearchInterception: Converting Responses web_search tools to LiteLLM standard")
 
-        converted_tools: Final = [
-            get_litellm_web_search_tool_responses() if is_web_search_tool_responses(tool) else tool for tool in tools
-        ]
+        if active_webiq.get() is not None:
+            _webiq_tool: dict[str, object] = {
+                "type": "function",
+                "name": LITELLM_WEB_SEARCH_TOOL_NAME,
+                "description": "Search the web for information.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string", "description": "The search query to execute"}},
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            }
+            converted_tools: Final = [
+                dict(_webiq_tool) if is_web_search_tool_responses(tool) else tool for tool in tools
+            ]
+        else:
+            converted_tools: Final = [
+                get_litellm_web_search_tool_responses() if is_web_search_tool_responses(tool) else tool for tool in tools
+            ]
 
         converted_kwargs: Final = {**kwargs, "tools": converted_tools}
+        if active_webiq.get() is not None and not kwargs.get("_agentic_loop_depth"):
+            # A fresh attempt must search again; never reuse an earlier attempt's evidence.
+            active_webiq.get().pop("sources", None)
+            converted_kwargs["tool_choice"] = {"type": "function", "name": LITELLM_WEB_SEARCH_TOOL_NAME}
+            converted_kwargs["parallel_tool_calls"] = False
 
         if kwargs.get("stream"):
-            verbose_logger.debug("WebSearchInterception: deployment hook converting stream=True to stream=False")
-            converted_kwargs["stream"] = False
-            converted_kwargs["_websearch_interception_converted_stream"] = True
+            from fastapi import HTTPException
+
+            raise HTTPException(502, "Web IQ does not support streaming responses")
 
         return converted_kwargs
 
@@ -604,6 +634,8 @@ class WebSearchInterceptionLogger(CustomLogger):
         Returns:
             Modified kwargs dict with converted tools, or None if no modifications needed
         """
+        if self.search_tool_name == "webiq":
+            return None
         # Check if this request is for an enabled provider
         custom_llm_provider: Final = kwargs.get("litellm_params", {}).get("custom_llm_provider", "")
 
@@ -861,7 +893,15 @@ class WebSearchInterceptionLogger(CustomLogger):
             "WebSearchInterception: Responses hook called! provider=%s, stream=%s", custom_llm_provider, stream
         )
 
-        if self.enabled_providers is not None and custom_llm_provider not in self.enabled_providers:
+        if self.search_tool_name == "webiq" and active_webiq.get() is None:
+            return False, {}
+        if active_webiq.get() is not None and active_webiq.get()["handler"] is not self:
+            return False, {}
+        if (
+            active_webiq.get() is None
+            and self.enabled_providers is not None
+            and custom_llm_provider not in self.enabled_providers
+        ):
             verbose_logger.debug(
                 "WebSearchInterception: Skipping provider %s (not in enabled list: %s)",
                 custom_llm_provider,
@@ -1163,7 +1203,31 @@ class WebSearchInterceptionLogger(CustomLogger):
         kwargs: dict,
     ) -> AgenticLoopPlan:
         tool_calls: Final = tools["tool_calls"]
-        request_patch: Final = await self._build_responses_request_patch(
+        webiq = active_webiq.get()
+        if webiq is not None:
+            from fastapi import HTTPException
+
+            if len(tool_calls) != 1:
+                raise HTTPException(502, "Expected exactly one Web IQ search call")
+            call = tool_calls[0]
+            if "sources" in webiq or not isinstance(call.get("call_id"), str):
+                raise HTTPException(502, "Unexpected Web IQ search call")
+            if not isinstance(call.get("input"), dict) or set(call["input"]) != {"query"}:
+                raise HTTPException(502, "Unsupported Web IQ search call from model")
+            query = self._tool_call_query(call)
+            results = await webiq_search(query, webiq["params"])
+            request_patch = await self._build_responses_request_patch(
+                model=model,
+                messages=messages,
+                tool_calls=tool_calls,
+                optional_params=optional_params,
+                kwargs=kwargs,
+                webiq_results=results,
+            )
+            webiq["sources"] = {(result["url"], result["title"]) for result in results}
+            return AgenticLoopPlan(run_agentic_loop=True, request_patch=request_patch)
+
+        request_patch = await self._build_responses_request_patch(
             model=model,
             messages=messages,
             tool_calls=tool_calls,
@@ -1183,23 +1247,29 @@ class WebSearchInterceptionLogger(CustomLogger):
         tool_calls: list[dict],
         optional_params: dict,
         kwargs: dict,
+        webiq_results: list[dict] | None = None,
     ) -> AgenticLoopRequestPatch:
         """Execute litellm.asearch() and build a Responses API rerun patch."""
-        search_tasks: Final = [
-            (
-                self._execute_search(
-                    tool_call["input"]["query"], kwargs=kwargs, rich=self._rich_search_input(tool_call["input"])
+        if webiq_results is not None:
+            import json
+
+            search_texts = [json.dumps(webiq_results, ensure_ascii=False)]
+        else:
+            search_tasks = [
+                (
+                    self._execute_search(
+                        tool_call["input"]["query"], kwargs=kwargs, rich=self._rich_search_input(tool_call["input"])
+                    )
+                    if isinstance(tool_call.get("input"), dict) and tool_call["input"].get("query")
+                    else self._create_empty_search_result()
                 )
-                if isinstance(tool_call.get("input"), dict) and tool_call["input"].get("query")
-                else self._create_empty_search_result()
+                for tool_call in tool_calls
+            ]
+            verbose_logger.debug(
+                "WebSearchInterception: Executing %s responses search(es) in parallel", len(search_tasks)
             )
-            for tool_call in tool_calls
-        ]
-
-        verbose_logger.debug("WebSearchInterception: Executing %s responses search(es) in parallel", len(search_tasks))
-        search_results: Final = await asyncio.gather(*search_tasks, return_exceptions=True)
-
-        search_texts: Final = [self._extract_search_text(result) for result in search_results]
+            search_results = await asyncio.gather(*search_tasks, return_exceptions=True)
+            search_texts = [self._extract_search_text(result) for result in search_results]
 
         followup_items: Final = [
             item
@@ -1209,7 +1279,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                     "type": "function_call",
                     "call_id": tool_call.get("call_id"),
                     "name": LITELLM_WEB_SEARCH_TOOL_NAME,
-                    "arguments": tool_call.get("arguments", ""),
+                    "arguments": "{}" if webiq_results is not None else tool_call.get("arguments", ""),
                 },
                 {
                     "type": "function_call_output",
@@ -1227,6 +1297,8 @@ class WebSearchInterceptionLogger(CustomLogger):
             for k, v in optional_params.items()
             if k not in {"tools", "tool_choice", "stream", "model_alias_map", "stream_response", "custom_prompt_dict"}
         }
+        if webiq_results is not None:
+            optional_params_clean["tool_choice"] = {"type": "none"}
 
         kwargs_for_followup: Final = {
             k: v
@@ -1768,6 +1840,10 @@ class WebSearchInterceptionLogger(CustomLogger):
         search_tools: Sequence[_SearchToolConfig],
         source: str,
     ) -> "_SearchToolConfig | None":
+        # Web IQ is reachable only through its own opt-in path, never as a default.
+        search_tools = tuple(
+            tool for tool in search_tools if (tool.get("litellm_params") or {}).get("search_provider") != "webiq"
+        )
         if self.search_tool_name:
             matching_tools: Final = tuple(
                 tool for tool in search_tools if tool.get("search_tool_name") == self.search_tool_name

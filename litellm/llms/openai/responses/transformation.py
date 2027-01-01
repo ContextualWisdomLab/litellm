@@ -563,14 +563,20 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
     ) -> ResponsesAPIResponse:
         """No transform applied since outputs are in OpenAI spec already"""
         try:
+            from litellm.integrations.websearch_interception.webiq import active_webiq
+
+            logged_response = "[Web IQ response redacted]" if active_webiq.get() is not None else raw_response.text
             logging_obj.post_call(
-                original_response=raw_response.text,
+                original_response=logged_response,
                 additional_args={"complete_input_dict": {}},
             )
             raw_response_json: Final = raw_response.json()
             raw_response_json["created_at"] = _safe_convert_created_field(raw_response_json["created_at"])
         except Exception:
-            raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
+            from litellm.integrations.websearch_interception.webiq import active_webiq
+
+            safe_message = "[Web IQ response redacted]" if active_webiq.get() is not None else raw_response.text
+            raise OpenAIError(message=safe_message, status_code=raw_response.status_code)
         raw_response_headers: Final = dict(raw_response.headers)
         processed_headers: Final = process_response_headers(raw_response_headers)
         try:
