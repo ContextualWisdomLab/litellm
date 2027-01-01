@@ -19,6 +19,7 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import EMPTY_MAPPING
 from litellm.integrations.custom_guardrail import ModifyResponseException
+from litellm.integrations.websearch_interception.webiq import active_webiq, prepare_webiq_request, validate_citations
 from litellm.llms.openai.responses.guardrail_translation.handler import (
     OpenAIResponsesHandler,
     build_blocked_response,
@@ -213,6 +214,7 @@ async def responses_api(
     request: Request,
     fastapi_response: Response,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    _webiq: None = Depends(prepare_webiq_request),
 ):
     """
     Follows the OpenAI Responses API spec: https://platform.openai.com/docs/api-reference/responses
@@ -263,6 +265,11 @@ async def responses_api(
 
     native_data_generator: Final = partial(select_data_generator, responses_stream_errors=True)
     data = await _read_request_body(request=request)
+    if active_webiq.get() is not None:
+        data.pop("include", None)
+        data["disable_fallbacks"] = True
+        data["num_retries"] = 0
+        data["turn_off_message_logging"] = True
 
     # Check if polling via cache should be used for this request
     from litellm.proxy.response_polling.polling_handler import (
@@ -429,6 +436,13 @@ async def responses_api(
                             "Failed to store background response in managed objects table: %s", e
                         )
 
+        webiq = active_webiq.get()
+        if webiq is not None:
+            if not isinstance(response, ResponsesAPIResponse):
+                raise HTTPException(502, "Web IQ requires a completed Responses result")
+            if "sources" not in webiq:
+                raise HTTPException(502, "Web IQ search was not executed")
+            validate_citations(response, webiq["sources"])
         return response
     except ModifyResponseException as e:
         # Guardrail passthrough: return violation message in Responses API format (200)

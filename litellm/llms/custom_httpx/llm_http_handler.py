@@ -5753,6 +5753,10 @@ class BaseLLMHTTPHandler:
                     api_surface,
                 )
             except Exception as e:
+                from litellm.integrations.websearch_interception.webiq import active_webiq
+
+                if api_surface == "responses" and active_webiq.get() is not None:
+                    raise
                 _call_id = getattr(logging_obj, "litellm_call_id", "unknown")
                 verbose_logger.exception(
                     "LiteLLM.AgenticHookError: Exception in agentic completion hooks [call_id=%s model=%s]: %s",

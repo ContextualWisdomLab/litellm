@@ -112,9 +112,7 @@ class WebSearchTransformation:
                 try:
                     parsed_input = json.loads(arguments) if arguments else {}
                 except json.JSONDecodeError:
-                    verbose_logger.warning(
-                        "WebSearchInterception: Failed to parse function_call arguments: %s", arguments
-                    )
+                    verbose_logger.warning("WebSearchInterception: Failed to parse function_call arguments")
                     parsed_input = {}
             elif isinstance(arguments, dict):
                 parsed_input = arguments
